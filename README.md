@@ -178,14 +178,15 @@ plenty of life, which prices pointless churn).
 The phone wallet, Noah, solves this with silent push notifications that wake the
 app, and this file used to say a server has no equivalent — which is why the
 gateway runs a keeper. **That was wrong about barkd, and is corrected here.**
-`barkd` 0.7.1 maintains itself: its daemon subscribes to the Ark server's round
+`barkd` maintains itself: its daemon subscribes to the Ark server's round
 events and calls `join_round_for_maintenance_refresh` on the first attempt of
 each round, refreshing whatever sits under the expiry threshold. The setting
-that would switch that subscription off, `daemon_manual_sync`, defaults to
-`false`, and nothing here sets it. Rounds are started by the server on a timer
+that would switch that subscription off, `daemon_manual_sync` (0.9: `manual_sync`
+in the `[daemon]` table), defaults to `false`, and nothing here sets it. Rounds are started by the server on a timer
 and broadcast to every subscriber, including a wallet doing nothing else.
 
-So the keeper is a second mechanism, not the only one. It is kept because it is
+So the keeper is a second mechanism, not the only one, and since 0.9 a third
+one sits under both (next section). The keeper is kept because it is
 observable from outside — `/health` publishes when maintenance last succeeded,
 and barkd's own refresh publishes nothing — and because it refreshes on a
 schedule this side controls. A new deployment does not need one: `barkpay` runs
@@ -211,16 +212,60 @@ before the first interval elapsed.
 
 The keeper therefore works through barkd's HTTP API: sync, read the chain tip
 from Esplora, list VTXOs, and refresh only those within
-`REFRESH_THRESHOLD_BLOCKS` (144, matching bark's own mainnet default). It
-deliberately does not call `POST /refresh/all`, which refreshes everything
+`REFRESH_THRESHOLD_BLOCKS` (144). Since 0.9 that is no longer bark's own
+mainnet default (216, see the next section) but the height at which the server
+runs the scheduled refresh, so the keeper only acts on a VTXO that is still
+waiting for one. It deliberately does not call `POST /refresh/all`, which refreshes everything
 regardless of expiry — the server charges 0 ppm near expiry and 2000-5000 ppm
 otherwise, so refreshing indiscriminately is a standing fee for nothing.
 
 The 6 hour interval is not arbitrary. `bark` refreshes a VTXO once it is within
-`vtxo_refresh_expiry_threshold` of expiring — 144 blocks, about 24 hours, on
-mainnet. So every VTXO gets four attempts inside its refresh window, which
+`vtxo_refresh_expiry_threshold` of expiring — 216 blocks, about 36 hours, on
+mainnet (144 before 0.9). So every VTXO gets six attempts inside its refresh window, which
 matters because a refresh is not local: it joins an Ark round, and rounds run
 hourly. A keeper that woke only once a day would get one shot at one round.
+
+## Scheduled refresh (barkd 0.9)
+
+From 0.9.0 `barkd` also schedules a **delegated refresh** with the Ark server for
+every spendable VTXO, as soon as it holds it. The server runs it for a wallet that
+is offline, so a wallet that missed every online window still gets its VTXOs
+refreshed. The fee is paid only if the server runs it. Nothing here switches it
+on: no config flag, no API call, and it does not depend on
+`auto_refresh_strategy` (default `self-signed`, which only decides who refreshes
+inside the online window).
+
+```
+expiry-216        expiry-144        expiry-120             expiry
+| barkd refreshes | the server runs | refresh is stale:    |
+| if it is online | the refresh     | exit the VTXO        |
+|                 |                 | on-chain             |
+```
+
+(mainnet defaults: `vtxo_refresh_expiry_threshold` 216, `vtxo_refresh_schedule_margin`
+72, `vtxo_refresh_schedule_grace` 24.) barkd's daemon keeps the schedule current on
+every new block, and `POST /api/v1/wallet/sync`, which the keeper calls every 6 h,
+ends by flushing it when something changed. `GET /api/v1/wallet/rounds` lists the
+scheduled refreshes with their `scheduled_height`.
+
+What the 0.7.1 to 0.9.1 upgrade changed at the gateway's edge, all measured against
+a wallet created by 0.7.1:
+
+- `GET /balance`: `spendable_sat` no longer counts VTXOs that can only be refreshed
+  or exited; they are in the new `needs_refresh_sat`. New too:
+  `pending_arkoor_send_sat`, `pending_offboard_sat`.
+- `POST /refresh` (`refresh/all`) takes at most one round participation (1000
+  inputs), soonest expiry first. It answers 400 `No VTXOs to refresh` for an empty
+  wallet, as 0.7.1 did.
+- `POST /send` (barkd 0.8.1): the destination may also be a BIP 321 URI or a bitcoin
+  address, which is paid on-chain. The spend caps count `amount_sat`, not the
+  on-chain fee on top of it, and the allowlist compares the destination string as
+  given. On 2026-12-16 the Ark server answered an on-chain send with
+  `offboards are temporarily disabled`.
+- `BARKD_NO_UI=1` is set in the image: 0.8.0 started hosting a web wallet on
+  barkd's port, and it logs a URL with the bearer token.
+- `BARK_DATADIR` replaces `BARKD_DATADIR` (deprecated). If the Coolify app still
+  sets `BARKD_DATADIR` it must name `/data`: barkd refuses to start when the two differ.
 
 ## A refresh waits on someone else's transaction
 
@@ -264,7 +309,7 @@ So a payment can arrive with hours left on it. `./wallet.sh vtxos` shows
 
 | file | what |
 |---|---|
-| `Dockerfile.build` | fetches upstream's `bark` + `barkd` 0.7.1 binaries, checksum-verified |
+| `Dockerfile.build` | fetches upstream's `bark` + `barkd` 0.9.1 binaries, checksum-verified |
 | `Dockerfile` | what Coolify deploys: a one-line pull of the CI-built image |
 | `.github/workflows/build.yml` | builds and pushes `ghcr.io/gaboe/payment-agent` |
 | `entrypoint.sh` | creates the wallet if absent, starts the keeper, runs `barkd` |

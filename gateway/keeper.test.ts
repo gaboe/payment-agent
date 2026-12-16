@@ -32,6 +32,27 @@ test("parseVtxos rejects shapes that would throw later", () => {
   expect(() => parseVtxos([{ id: 1, amount_sat: 1, expiry_height: 2, state: { type: "x" } }])).toThrow(/missing/);
 });
 
+// What barkd 0.9.1 returns for a VTXO (bark-rest/openapi.json, VtxoInfo plus
+// the wallet state). Since 0.9.1 `user_pubkey` is left out for a VTXO with no
+// single user key, and `exit_depth` can be null; the keeper reads neither.
+const barkd091Vtxo = {
+  id: "5a1c0e5f0d3b9a8e7c6b5a4d3c2b1a0f9e8d7c6b5a4d3c2b1a0f9e8d7c6b5a4d:0",
+  amount_sat: 10_000,
+  policy_type: "pubkey",
+  server_pubkey: "0375b2e4f6abe5b00736359de211c35d9e72b615e5fd424d8ad1e68a8b300b97b5",
+  expiry_height: 980_000,
+  exit_delta: 144,
+  exit_depth: null,
+  chain_anchor: "0000000000000000000000000000000000000000000000000000000000000000:1",
+  state: { type: "spendable" },
+};
+
+test("parseVtxos accepts a 0.9.1 VTXO without user_pubkey", () => {
+  const [vtxo] = parseVtxos([barkd091Vtxo]);
+  expect(vtxo.expiry_height).toBe(980_000);
+  expect(vtxo.state.type).toBe("spendable");
+});
+
 test("parseVtxos accepts a well-formed list", () => {
   const ok = parseVtxos([{ id: "a", amount_sat: 500, expiry_height: 100, state: { type: "spendable" } }]);
   expect(ok).toHaveLength(1);
@@ -67,7 +88,7 @@ test("rejects when the refresh is refused", async () => {
       }
       return new Response("round is closed", { status: 500 });
     };
-    expect(runKeeperOnce(deps(bark))).rejects.toThrow(/failed with 500/);
+    await expect(runKeeperOnce(deps(bark))).rejects.toThrow(/failed with 500/);
   } finally {
     globalThis.fetch = original;
   }
@@ -79,8 +100,36 @@ test("resolves when there is nothing due", async () => {
   try {
     const bark = async (path: string) =>
       path.includes("/sync") ? new Response("", { status: 200 }) : json([]);
-    expect(runKeeperOnce(deps(bark))).resolves.toBeUndefined();
+    await expect(runKeeperOnce(deps(bark))).resolves.toBeUndefined();
   } finally {
     globalThis.fetch = original;
   }
+});
+
+test("refreshes exactly the due VTXOs through the 0.9.1 refresh endpoint", async () => {
+  const original = globalThis.fetch;
+  globalThis.fetch = (async () => new Response("979900", { status: 200 })) as typeof fetch;
+  const calls: { path: string; method: string; body: unknown }[] = [];
+  try {
+    const bark = async (path: string, init?: RequestInit) => {
+      calls.push({ path, method: init?.method ?? "GET", body: init?.body ? JSON.parse(String(init.body)) : undefined });
+      if (path === "/api/v1/wallet/sync") return new Response("", { status: 200 });
+      if (path === "/api/v1/wallet/vtxos") {
+        return json([
+          { ...barkd091Vtxo, id: "due:0", expiry_height: 980_000 },
+          { ...barkd091Vtxo, id: "far:0", expiry_height: 983_000 },
+        ]);
+      }
+      return json({ participation: { outputs: [] } });
+    };
+    await runKeeperOnce(deps(bark));
+  } finally {
+    globalThis.fetch = original;
+  }
+  expect(calls.map((c) => c.method + " " + c.path)).toEqual([
+    "POST /api/v1/wallet/sync",
+    "GET /api/v1/wallet/vtxos",
+    "POST /api/v1/wallet/refresh/vtxos",
+  ]);
+  expect(calls[2].body).toEqual({ vtxos: ["due:0"] });
 });
