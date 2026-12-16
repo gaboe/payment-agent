@@ -7,7 +7,7 @@
 # binaries upstream tests and ships.
 FROM debian:bookworm-slim
 
-ARG BARK_VERSION=0.7.1
+ARG BARK_VERSION=0.9.1
 ARG TARGETARCH
 
 RUN apt-get update \
@@ -21,10 +21,12 @@ RUN set -eu; \
         arm64) ARCH=arm64 ;; \
         *) echo "unsupported architecture: $TARGETARCH" >&2; exit 1 ;; \
     esac; \
-    BASE="https://gitlab.com/api/v4/projects/ark-bitcoin%2Fbark/packages/generic/release-assets/bark-0%2E7%2E1"; \
+    # The URL escapes the dots of the version: 0.9.1 -> 0%2E9%2E1.
+    V=$(echo "$BARK_VERSION" | sed 's/\./%2E/g'); \
+    BASE="https://gitlab.com/api/v4/projects/ark-bitcoin%2Fbark/packages/generic/release-assets/bark-$V"; \
     curl -fsSL "$BASE/SHA256SUMS" -o /tmp/SHA256SUMS; \
     for bin in bark barkd; do \
-        curl -fsSL "$BASE/${bin}-0%2E7%2E1-linux-${ARCH}" -o "/usr/local/bin/${bin}"; \
+        curl -fsSL "$BASE/${bin}-${V}-linux-${ARCH}" -o "/usr/local/bin/${bin}"; \
         # Verify against upstream's own checksum file before trusting the binary.
         expected=$(grep " ${bin}-${BARK_VERSION}-linux-${ARCH}\$" /tmp/SHA256SUMS | cut -d' ' -f1); \
         actual=$(sha256sum "/usr/local/bin/${bin}" | cut -d' ' -f1); \
@@ -50,7 +52,11 @@ RUN chmod +x /usr/local/bin/entrypoint.sh
 
 # barkd listens on loopback only: everything from outside goes through the
 # gateway, which is the whole point of having one.
-ENV BARKD_DATADIR=/data \
+# BARK_DATADIR replaces BARKD_DATADIR (deprecated since 0.9.1). BARKD_NO_UI turns
+# off the web wallet that barkd hosts since 0.8.0: nothing reaches it through
+# the gateway, and it logs a URL carrying the bearer token.
+ENV BARK_DATADIR=/data \
+    BARKD_NO_UI=1 \
     BARKD_BIND_HOST=127.0.0.1 \
     BARKD_BIND_PORT=3000 \
     GATEWAY_PORT=3001 \

@@ -1,5 +1,22 @@
 /**
- * Keeps the wallet's VTXOs from expiring.
+ * Keeps the wallet's VTXOs from expiring. It is the observable backup of two
+ * mechanisms inside barkd 0.9, not the only one. In blocks before a VTXO's
+ * expiry, on mainnet:
+ *
+ *     216  barkd's daemon joins a round and refreshes the VTXO itself
+ *          (`auto_refresh_strategy = "self-signed"`, the default)
+ *     144  the Ark server runs the delegated refresh that barkd scheduled for
+ *          the VTXO as soon as it held it, so a wallet that stayed offline is
+ *          still refreshed, and the fee is paid only if the server runs it
+ *     120  the scheduled refresh is stale: only an on-chain exit is left
+ *
+ * No setting or API call enables the schedule. barkd's daemon keeps it current
+ * on every new block, and `POST /wallet/sync` ends by flushing it when
+ * something changed, so the sync below is a second trigger for it.
+ *
+ * What this adds: `/health` publishes when a pass last succeeded, which neither
+ * mechanism does, and at `REFRESH_THRESHOLD_BLOCKS` (144, the height of the
+ * scheduled refresh) it refreshes a VTXO that is still waiting for one.
  *
  * This cannot be done with `bark maintain`: the CLI takes an exclusive lock on
  * the datadir, and barkd already holds it —
@@ -44,7 +61,8 @@ export function parseVtxos(value: unknown): Vtxo[] {
 
 /**
  * VTXOs close enough to expiry that they should be refreshed now.
- * `bark`'s own default threshold on mainnet is 144 blocks (~24h).
+ * The default threshold is 144 blocks (~24h), the height of the server's
+ * scheduled refresh; bark's own must-refresh window opens at 216.
  */
 export function vtxosNeedingRefresh(
   vtxos: Vtxo[],
